@@ -19,6 +19,17 @@ struct MoveTarget {
 #[derive(Component)]
 struct MoveSpeed(f32);
 
+/// Tracks the current animation state on the AnimationPlayer child entity.
+#[derive(Component, PartialEq)]
+enum CharacterAnimState {
+    Idle,
+    Walking,
+}
+
+/// Stores the entity that holds the AnimationPlayer so other systems can drive it.
+#[derive(Resource)]
+struct AnimationPlayerEntity(Entity);
+
 impl Plugin for PlayerPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(Startup, bootstrap).add_systems(
@@ -27,7 +38,8 @@ impl Plugin for PlayerPlugin {
                 setup_scene_animations,
                 handle_mouse_click,
                 move_player_to_target,
-                rotate_player_toward_target
+                rotate_player_toward_target,
+                update_animation_state,
             ),
         );
     }
@@ -97,7 +109,6 @@ fn handle_mouse_click(
         position: hit_point,
     });
 }
-
 
 fn rotate_player_toward_target(
     mut query: Query<(&mut Transform, &MoveTarget), With<Player>>,
@@ -190,18 +201,70 @@ fn setup_scene_animations(
         (With<AnimationPlayer>, Without<AnimationGraphHandle>),
     >,
 ) {
-    // Find animation players in the scene hierarchy and set them up
     for (entity, mut player) in &mut found_players {
         let mut transitions = AnimationTransitions::new();
 
-        // Start playing the walk animation
+        // Short blend duration avoids the T-pose → idle stretch on spawn.
+        // A 1-second blend was interpolating from the bind pose, making the
+        // shoes (end of the bone chain) appear to elastically snap into place.
         transitions
-            .play(&mut player, animations.idle, Duration::from_secs(1))
+            .play(&mut player, animations.idle, Duration::from_millis(200))
             .repeat();
 
-        commands
-            .entity(entity)
-            .insert((AnimationGraphHandle(animations.graph.clone()), transitions));
+        commands.entity(entity).insert((
+            AnimationGraphHandle(animations.graph.clone()),
+            transitions,
+            CharacterAnimState::Idle,
+        ));
+
+        // Store the animation player entity so update_animation_state can find it.
+        commands.insert_resource(AnimationPlayerEntity(entity));
+    }
+}
+
+/// Switches between idle and walk animations based on whether the player has a MoveTarget.
+///
+/// NOTE: If the walk animation (Animation13) has root motion baked in, the
+/// character will drift or shoes will still appear elastic because the root
+/// bone translation and the code-driven Transform movement fight each other.
+/// In that case, re-export the animation from your 3D tool with root motion
+/// stripped (bake the motion onto the entity, not the root bone).
+fn update_animation_state(
+    player_query: Query<Option<&MoveTarget>, With<Player>>,
+    animations: Res<Animations>,
+    anim_player_entity: Option<Res<AnimationPlayerEntity>>,
+    mut anim_players: Query<(
+        &mut AnimationPlayer,
+        &mut AnimationTransitions,
+        &mut CharacterAnimState,
+    )>,
+) {
+    let Some(anim_entity) = anim_player_entity else {
+        return;
+    };
+    let Ok(move_target) = player_query.single() else {
+        return;
+    };
+    let Ok((mut player, mut transitions, mut state)) =
+        anim_players.get_mut(anim_entity.0)
+    else {
+        return;
+    };
+
+    let is_moving = move_target.is_some();
+
+    if is_moving && *state == CharacterAnimState::Idle {
+        transitions
+            .play(&mut player, animations.walk, Duration::from_millis(150))
+            .repeat();
+        *state = CharacterAnimState::Walking;
+    } else if !is_moving && *state == CharacterAnimState::Walking {
+        // Transition back to idle so bones (including feet/shoes) return to a
+        // neutral standing pose rather than freezing mid-stride.
+        transitions
+            .play(&mut player, animations.idle, Duration::from_millis(200))
+            .repeat();
+        *state = CharacterAnimState::Idle;
     }
 }
 
